@@ -1,0 +1,179 @@
+#include <SPI.h>
+#include <Wire.h> 
+// ADXL345 SPI Library
+#include <SparkFun_ADXL345.h>
+// OLED Libraries
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+// MAX30102 Libraries (Requires I2C)
+#include "MAX30105.h" 
+#include "heartRate.h" 
+
+const int CS_PIN = 5; 
+const int G_RANGE = 8; 
+ADXL345 accel = ADXL345(CS_PIN);
+
+// Scale factor for 8G range (LSB/g)
+#define ADXL345_8G_SCALE_FACTOR (64.0) 
+// G to m/s^2 conversion
+#define SENSORS_GRAVITY_EARTH (9.80665f) 
+
+//OLED Configuration (I2C)
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+#define OLED_RESET -1
+#define SCREEN_ADDRESS 0x3C
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+
+//MAX30102
+MAX30105 particleSensor;
+const byte RATE_SIZE = 10; 
+byte rates[RATE_SIZE];     
+byte rateSpot = 0;
+long lastBeat = 0; 
+float instantaneousBPM;
+int beatAvg = 0; 
+
+
+void updateOLED(int bpm, long irValue, float accel_X, float accel_Y, float accel_Z)
+{
+  display.clearDisplay();
+  display.setTextWrap(false);
+  display.setTextColor(SSD1306_WHITE);
+
+  //Display BPM: Value - Centered (Top Half)
+  String bpmStr = String(bpm);
+  String fullText = "BPM: " + bpmStr;
+
+  display.setTextSize(2); 
+  int textWidth = fullText.length() * 12; // Size 2 is 12 pixels wide
+  int startX = (SCREEN_WIDTH - textWidth) / 2;
+
+  display.setCursor(startX, 0); 
+  display.print(fullText);
+
+  // Display status slightly below the BPM
+  display.setTextSize(1);
+  display.setCursor(0, 20);
+  if (irValue < 50000)
+  {
+      display.print("--- No Finger ---");
+  } else if (bpm == 0) {
+      display.print("--- Reading... ---");
+  } else {
+      display.print("--- Heartbeat Detected ---");
+  }
+
+  //Display ADXL Readings (Bottom Half)
+  display.setCursor(0, 35); 
+  display.print("ACCEL (m/s2)");
+  display.drawFastHLine(0, 43, SCREEN_WIDTH, SSD1306_WHITE); //separate line
+
+  // X, Y, Z coordinates
+  display.setCursor(0, 48);
+  display.print("X:");
+  display.print(accel_X, 1); 
+
+  display.setCursor(45, 48);
+  display.print("Y:");
+  display.print(accel_Y, 1);
+
+  display.setCursor(90, 48);
+  display.print("Z:");
+  display.print(accel_Z, 1);
+  
+  // Push the buffer to the display
+  display.display();
+}
+
+
+void setup() {
+  Serial.begin(115200);
+
+  //oled initialization (I2C)
+  if(!display.begin(SSD1306_SWITCHCAPVCC, SCREEN_ADDRESS)) {
+    Serial.println(F("SSD1306 allocation failed"));
+    for(;;);
+  }
+  display.clearDisplay();
+  
+  //ADXL345 initialization (SPI)
+  SPI.begin();
+  accel.powerOn();
+  accel.setRangeSetting(G_RANGE);
+  
+  //max30102 initialization (I2C)
+  if (!particleSensor.begin(Wire, I2C_SPEED_FAST)) 
+  {
+    Serial.println("MAX30105 not found.");
+  }
+  byte ledBrightness = 0x80; 
+  byte sampleAverage = 16;   
+  byte ledMode = 2;          
+  int sampleRate = 400;      
+  int pulseWidth = 411;      
+  int adcRange = 16384;      
+  particleSensor.setup(ledBrightness, sampleAverage, ledMode, sampleRate, pulseWidth, adcRange);
+  particleSensor.setPulseAmplitudeRed(0x01); 
+
+  Serial.println("Initialization complete. Monitor running.");
+  display.setCursor(0, 0);
+  display.println("System Ready!");
+  display.display();
+  delay(1000);
+}
+
+
+void loop() {
+
+  int x_raw, y_raw, z_raw;
+  float accel_m_s2_X, accel_m_s2_Y, accel_m_s2_Z;
+
+//MAX30102
+  long irValue = particleSensor.getIR();
+  
+  if (irValue > 100000)
+  {
+    if (checkForBeat(irValue) == true)
+    {
+      long delta = millis() - lastBeat;
+      lastBeat = millis();
+      instantaneousBPM = 60 / (delta / 1000.0);
+
+      if (instantaneousBPM < 255 && instantaneousBPM > 40)
+      {
+        rates[rateSpot++] = (byte)instantaneousBPM; 
+        rateSpot %= RATE_SIZE;                     
+        beatAvg = 0;
+        for (byte x = 0; x < RATE_SIZE; x++)
+          beatAvg += rates[x];
+        beatAvg /= RATE_SIZE;
+        beatAvg += 10; 
+      }
+    }
+  } else {
+    // Reset BPM indicators if finger is removed 
+    // beatAvg = 0; 
+  }
+
+  //ADXL
+  accel.readAccel(&x_raw, &y_raw, &z_raw); 
+  
+  float accel_g_X = x_raw / ADXL345_8G_SCALE_FACTOR;
+  float accel_g_Y = y_raw / ADXL345_8G_SCALE_FACTOR;
+  float accel_g_Z = z_raw / ADXL345_8G_SCALE_FACTOR;
+
+  accel_m_s2_X = accel_g_X * SENSORS_GRAVITY_EARTH;
+  accel_m_s2_Y = accel_g_Y * SENSORS_GRAVITY_EARTH;
+  accel_m_s2_Z = accel_g_Z * SENSORS_GRAVITY_EARTH;
+
+
+  updateOLED(beatAvg, irValue, accel_m_s2_X, accel_m_s2_Y, accel_m_s2_Z);
+  
+  Serial.print("IR:"); Serial.print(irValue);
+  Serial.print(" | BPM:"); Serial.print(beatAvg);
+  Serial.print(" | X:"); Serial.print(accel_m_s2_X, 2);
+  Serial.print(" Y:"); Serial.print(accel_m_s2_Y, 2);
+  Serial.print(" Z:"); Serial.println(accel_m_s2_Z, 2);
+
+}
